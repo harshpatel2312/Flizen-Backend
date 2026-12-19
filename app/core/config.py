@@ -26,6 +26,12 @@ class Settings:
     STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "")
     STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")
 
+    # Booking timeline: submitted payments and airline bookings still unresolved
+    # after this long fail, and any amount charged is refunded.
+    BOOKING_CONFIRMATION_TIMEOUT_SECONDS = int(os.getenv("BOOKING_CONFIRMATION_TIMEOUT_SECONDS", "300"))
+    # Background check for stuck bookings; 0 disables it.
+    BOOKING_WATCHDOG_INTERVAL_SECONDS = int(os.getenv("BOOKING_WATCHDOG_INTERVAL_SECONDS", "60"))
+
     # Frontend
     FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173")
 

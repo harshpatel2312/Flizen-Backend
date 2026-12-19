@@ -50,7 +50,8 @@ class _FakeDocRef:
         # Firestore's create() fails if the doc already exists — the semantic
         # our fulfillment code relies on for event-id idempotency.
         if self._path in self._store:
-            raise Exception("AlreadyExists")
+            from google.api_core.exceptions import AlreadyExists
+            raise AlreadyExists(self._path)
         self._store[self._path] = dict(data)
 
     def get(self):
@@ -105,6 +106,9 @@ class _FakeQuery:
             for field, op, val in self._filters:
                 actual = doc.get(field)
                 if op == "==" and actual != val:
+                    ok = False
+                    break
+                if op == ">=" and (actual is None or actual < val):
                     ok = False
                     break
             if ok:
@@ -207,6 +211,7 @@ def app_and_client(fake_db, monkeypatch):
             # Set by tests to force retrieve() to return a specific intent.
             self.force_retrieve = None
             self.raise_on_create = None
+            self.raise_on_cancel = None
             self.raise_on_refund = None
             self.raise_on_verify = None
             self.refunds: list = []
@@ -254,6 +259,8 @@ def app_and_client(fake_db, monkeypatch):
 
         def cancel_payment_intent(self, intent_id):
             self.calls.append(("cancel", {"intent_id": intent_id}))
+            if self.raise_on_cancel is not None:
+                raise self.raise_on_cancel
             pi = self.intents.get(intent_id)
             if pi:
                 pi.status = "canceled"

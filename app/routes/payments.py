@@ -40,6 +40,7 @@ from app.services.stripe_service import (
     TERMINAL_DEAD_STATUSES,
     TERMINAL_SUCCESS_STATUSES,
     UnsupportedCurrencyError,
+    get_stripe_service,
     to_stripe_minor_units,
 )
 
@@ -47,12 +48,6 @@ logger = get_logger(__name__)
 router = APIRouter(prefix="/api/payments", tags=["payments"])
 
 _PAYABLE_BOOKING_STATUSES = frozenset({"draft_awaiting_payment", "payment_failed"})
-
-_stripe_service = StripeService()
-
-
-def get_stripe_service() -> StripeService:
-    return _stripe_service
 
 
 def _idempotency_key(booking_id: str, amount_minor: int, currency: str) -> str:
@@ -289,8 +284,14 @@ async def stripe_webhook(
     try:
         event = stripe_svc.verify_webhook(raw, sig)
     except InvalidSignatureError:
+        # Usually STRIPE_WEBHOOK_SECRET doesn't match the `stripe listen` / dashboard secret.
+        logger.warning(
+            "Rejected Stripe webhook: invalid signature. Check that STRIPE_WEBHOOK_SECRET "
+            "matches the endpoint's signing secret (`stripe listen --print-secret` locally)."
+        )
         raise HTTPException(status_code=400, detail="Invalid signature")
     except StripeServiceError:
+        logger.error("Rejected Stripe webhook: STRIPE_WEBHOOK_SECRET is not configured.")
         raise HTTPException(status_code=500, detail="Webhook is not configured")
 
     try:

@@ -32,8 +32,9 @@ app/
   services/
     airport_service.py     # Airport lookup from the JSON cache
     booking_records.py     # Payment records: bookings/{id}/payments/{payment_intent_id}
+    booking_watchdog.py    # Background check: applies the booking timeline to stuck bookings
     duffel_service.py      # Duffel offers / orders integration
-    fulfillment_service.py # Stripe webhook -> Duffel order -> refund on failure
+    fulfillment_service.py # Stripe payment -> Duffel order -> refund on failure; reconcile + timeouts
     itinerary.py           # Duffel offer/order -> stored itinerary + order details (fare, refs, tickets)
     stripe_service.py      # Stripe PaymentIntents, refunds, webhook verification
   data/
@@ -43,7 +44,7 @@ docs/
   FIRESTORE.md             # Firestore data model, status flow, duplicate protection
 scripts/
   backfill_itineraries.py  # One-off: add itineraries, fare details, logos to older bookings from Duffel
-tests/                     # pytest suite (bookings, payments, webhook, round trip, trips)
+tests/                     # pytest suite (bookings, payments, webhook, booking timeline, round trip, trips)
 logs/                      # Log output directory (auto-created)
 firebase.json              # Firebase CLI config (Firestore rules + indexes)
 firestore.rules            # Security rules: owner-only reads, no client writes
@@ -70,8 +71,10 @@ Copy `.env.example` to `.env` and fill in the values:
 | `ENVIRONMENT`               | `development` (DEBUG logging, auto-reload) or `production`.                               |
 | `DUFFEL_ACCESS_TOKEN`       | Duffel API token (`duffel_test_...` locally).                                             |
 | `STRIPE_SECRET_KEY`         | Stripe secret key (`sk_test_...` locally).                                                |
-| `STRIPE_WEBHOOK_SECRET`     | Signing secret for `/api/payments/webhook` (`whsec_...`).                                 |
+| `STRIPE_WEBHOOK_SECRET`     | Signing secret for `/api/payments/webhook` (`whsec_...`). Must match exactly, or every webhook is rejected with 400. |
 | `FRONTEND_URL`              | Frontend origin. Reserved: the Stripe return URL is currently built by the frontend.     |
+| `BOOKING_CONFIRMATION_TIMEOUT_SECONDS` | Booking timeline (default `300`). A submitted payment or airline booking still unresolved after this fails, and any charge is refunded. Keep it well above the 60 s Duffel order timeout. |
+| `BOOKING_WATCHDOG_INTERVAL_SECONDS` | How often the background watchdog checks for stuck bookings (default `60`; `0` disables it). |
 
 Place your Firebase service-account JSON at `FIREBASE_CREDENTIALS_PATH`. Do **not** commit `.env` or `firebase-admin-key.json`; both are in `.gitignore`.
 
@@ -83,6 +86,7 @@ Place your Firebase service-account JSON at `FIREBASE_CREDENTIALS_PATH`. Do **no
 | `bookings/{bookingId}`                            | Booking, travellers, itinerary, and payment / fulfillment state. |
 | `bookings/{bookingId}/payments/{paymentIntentId}` | One record per Stripe payment attempt (ids, amounts, statuses, refunds). |
 | `stripe_events/{eventId}`                         | Processed Stripe event ids (webhook idempotency lock).          |
+| `fulfillment_claims/{paymentIntentId}`            | One-time claim to fulfil a paid booking (webhook, poll, or watchdog). |
 
 All reads and writes go through this backend (Firebase Admin SDK); the frontend never accesses Firestore directly. Full field reference, status flow, and duplicate protection: [docs/FIRESTORE.md](docs/FIRESTORE.md).
 
@@ -122,7 +126,7 @@ stripe listen --forward-to http://localhost:8000/api/payments/webhook
 # Copy the whsec_... it prints into STRIPE_WEBHOOK_SECRET, then restart the backend.
 ```
 
-If this is not running, Stripe shows the payment as succeeded but the booking stays on "Securing your booking". To re-deliver a missed event: `stripe events resend <evt_id>`.
+If this is not running, or `STRIPE_WEBHOOK_SECRET` doesn't match the secret `stripe listen` prints (it can change between sessions), webhooks are rejected and the log shows `Rejected Stripe webhook: invalid signature`. Bookings still complete: the status page and the background watchdog check Stripe directly (see [Booking timeline](#booking-timeline)), but fix the secret so webhooks work. To re-deliver a missed event: `stripe events resend <evt_id>`.
 
 Useful test triggers:
 
@@ -145,8 +149,8 @@ stripe trigger charge.refunded
 | PUT    | `/profile`                   | Yes  | Save the signed-in user's profile                               |
 | POST   | `/api/bookings/draft`        | Yes  | Create a booking draft from one Duffel offer                    |
 | GET    | `/api/bookings`              | Yes  | List the user's bookings with their itineraries (newest first, up to 200) |
-| GET    | `/api/bookings/{booking_id}` | Yes  | Booking summary (used for live status polling)                  |
-| GET    | `/api/bookings/{booking_id}/details` | Yes | Trip details for My Trips: itinerary, seats & baggage, fare details, airline references, traveller names, payment history |
+| GET    | `/api/bookings/{booking_id}` | Yes  | Booking summary (used for live status polling); reconciles with Stripe first |
+| GET    | `/api/bookings/{booking_id}/details` | Yes | Trip details for My Trips: itinerary, seats & baggage, fare details, airline references, traveller names, payment history; reconciles with Stripe first |
 | POST   | `/api/payments/intents`      | Yes  | Create or reuse a Stripe PaymentIntent for a draft              |
 | POST   | `/api/payments/webhook`      | Stripe signature | Stripe webhook (signature-verified, idempotent)     |
 
@@ -200,9 +204,21 @@ draft_awaiting_payment -> fulfilling -> confirmed
 draft_awaiting_payment <-> payment_failed   (declined card; retry allowed)
 draft_awaiting_payment | payment_failed -> canceled
 fulfilling -> failed_refunding -> refunded
+canceled -> failed_refunding -> refunded    (payment timed out, then succeeded anyway)
 ```
 
 Webhook events are deduplicated through the `stripe_events` collection, and the booking status is checked before calling Duffel, so a re-delivered event never creates a second order.
+
+### Booking timeline
+
+Fulfillment does not depend on the webhook alone. `GET /api/bookings/{id}` (polled by the status page), `GET /api/bookings/{id}/details`, and a background watchdog (`app/services/booking_watchdog.py`, every `BOOKING_WATCHDOG_INTERVAL_SECONDS`) call `fulfillment_service.reconcile_booking`, which:
+
+- **Payment succeeded in Stripe but no webhook arrived:** fulfils the booking exactly as the webhook would. Whichever path first creates `fulfillment_claims/{payment_intent_id}` calls Duffel; the others skip.
+- **Payment submitted but not confirmed** (`processing`, `requires_action`, ...) for longer than `BOOKING_CONFIRMATION_TIMEOUT_SECONDS`: cancels the PaymentIntent and marks the booking `canceled` (`failure_reason: payment_confirmation_timeout`). If Stripe can't cancel it yet, the booking keeps `payment_cancel_pending` and the payment is refunded if it later succeeds (`paid_after_cancel`).
+- **Airline booking still `fulfilling`** longer than the timeout after payment: marks it `failed_refunding` (`fulfillment_timeout`) and refunds.
+- **Declined card** seen on the PaymentIntent: marks `payment_failed`.
+
+The watchdog covers bookings nobody is viewing: `fulfilling` ones, timed-out ones awaiting cancellation, and drafts with a PaymentIntent created in the last 2 hours.
 
 ### Contact phone validation
 

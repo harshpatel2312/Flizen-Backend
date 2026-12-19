@@ -189,3 +189,11 @@ class StripeService:
         except Exception as exc:
             # Malformed body etc.
             raise InvalidSignatureError("Malformed webhook payload") from exc
+
+
+_default_service = StripeService()
+
+
+def get_stripe_service() -> StripeService:
+    """FastAPI dependency shared by the payment and booking routes; tests override it."""
+    return _default_service

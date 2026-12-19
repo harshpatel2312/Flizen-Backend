@@ -14,10 +14,24 @@ an order id and booking reference.
 Every handled event is also mirrored to the payment record
 `bookings/{id}/payments/{payment_intent_id}` (see booking_records), so the
 booking's payment history stays in sync with Stripe.
+
+Webhooks are not the only path. `reconcile_booking` (run when a booking is
+read and by the background watchdog) asks Stripe directly, so a missed or
+rejected webhook can't leave a paid booking pending. It also enforces the
+booking timeline (`BOOKING_CONFIRMATION_TIMEOUT_SECONDS`):
+- a submitted payment Stripe hasn't settled in time is cancelled
+  (`canceled`, failure_reason `payment_confirmation_timeout`); if it succeeds
+  anyway, it is refunded;
+- an airline booking still `fulfilling` in time fails and is refunded.
+Only one path may fulfill a payment: `fulfillment_claims/{payment_intent_id}`
+is created atomically before the Duffel order is attempted.
 """
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from google.api_core.exceptions import AlreadyExists
+
+from app.core.config import settings
 from app.core.logging import get_logger
 from app.models.booking import normalize_phone_e164
 from app.services.booking_records import (
@@ -46,6 +60,17 @@ STATUS_CANCELED           = "canceled"
 STATUS_FAILED_REFUNDING   = "failed_refunding"
 STATUS_REFUNDED           = "refunded"
 
+# failure_reason values set by the booking timeline.
+REASON_PAYMENT_TIMEOUT     = "payment_confirmation_timeout"
+REASON_FULFILLMENT_TIMEOUT = "fulfillment_timeout"
+REASON_PAID_AFTER_CANCEL   = "paid_after_cancel"
+
+FULFILLMENT_CLAIMS = "fulfillment_claims"
+
+# PaymentIntent statuses meaning the customer submitted a payment Stripe hasn't settled.
+_SUBMITTED_INTENT_STATUSES = {
+    "processing", "requires_action", "requires_confirmation", "requires_capture",
+}
 # A declined card leaves the PaymentIntent open, so the customer can retry on
 # the same intent; a later success must still be fulfilled.
 _PROCEED_STATUSES = {STATUS_DRAFT, STATUS_PAYMENT_RECEIVED, STATUS_PAYMENT_FAILED}
@@ -64,6 +89,20 @@ _REFUND_EVENTS = {"refund.created", "refund.updated", "refund.failed", "charge.r
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _timed_out(iso_ts: Optional[str]) -> bool:
+    """True once `iso_ts` is older than the booking confirmation timeout."""
+    if not iso_ts:
+        return False
+    try:
+        ts = datetime.fromisoformat(str(iso_ts).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    age = (datetime.now(timezone.utc) - ts).total_seconds()
+    return age >= settings.BOOKING_CONFIRMATION_TIMEOUT_SECONDS
 
 
 def _get(obj: Any, key: str, default=None):
@@ -139,6 +178,31 @@ def _acquire_event_lock(db, event_id: str, event_type: str) -> bool:
         return False
 
 
+def _claim_fulfillment(db, booking_id: str, payment_intent_id: Optional[str]) -> bool:
+    """Atomically claim the right to fulfill one payment.
+
+    The webhook, a status poll, and the watchdog may all see the same
+    succeeded payment; only the winner creates the Duffel order. Errors other
+    than AlreadyExists propagate so the caller retries later instead of
+    treating the payment as handled.
+    """
+    ref = db.collection(FULFILLMENT_CLAIMS).document(payment_intent_id or booking_id)
+    try:
+        ref.create({
+            "booking_id":        booking_id,
+            "payment_intent_id": payment_intent_id,
+            "claimed_at":        _now(),
+        })
+        return True
+    except AlreadyExists:
+        return False
+
+
+def _claimed_at(db, booking_id: str, payment_intent_id: Optional[str]) -> Optional[str]:
+    snap = db.collection(FULFILLMENT_CLAIMS).document(payment_intent_id or booking_id).get()
+    return (snap.to_dict() or {}).get("claimed_at") if snap.exists else None
+
+
 async def process_event(event: Any, *, db, duffel_svc, stripe_svc) -> dict:
     event_id   = _get(event, "id")
     event_type = _get(event, "type")
@@ -205,6 +269,13 @@ def _sync_intent_record(db, booking: dict, intent: Any, status: str) -> None:
 
 async def _handle_pi_succeeded(db, booking, booking_ref, obj, duffel_svc, stripe_svc) -> dict:
     current = booking.get("status")
+    if current == STATUS_CANCELED and not booking.get("refund_state"):
+        # Paid after the booking was cancelled (e.g. the payment timed out):
+        # there is no booking to fulfil, so the money goes back.
+        booking_ref.set({"payment_cancel_pending": False}, merge=True)
+        return await _mark_failed_and_refund(
+            db, booking, booking_ref, stripe_svc, reason=REASON_PAID_AFTER_CANCEL,
+        )
     if current not in _PROCEED_STATUSES:
         # Something already advanced the booking (fulfilling/confirmed/failed).
         # Do NOT re-attempt Duffel order creation.
@@ -214,9 +285,15 @@ async def _handle_pi_succeeded(db, booking, booking_ref, obj, duffel_svc, stripe
         )
         return {"status": "already_advanced", "current_status": current}
 
-    # Transition to fulfilling to block any concurrent event from also creating
-    # a Duffel order. In production this is safer wrapped in a Firestore
-    # transaction; sequential correctness is enforced by the event-id lock above.
+    if not _claim_fulfillment(
+        db, booking.get("booking_id"), _get(obj, "id") or booking.get("payment_intent_id"),
+    ):
+        logger.info(
+            "Fulfillment already claimed booking_id=%s", booking.get("booking_id"),
+        )
+        return {"status": "already_claimed"}
+
+    # Transition to fulfilling so later events see the booking as in progress.
     booking_ref.set({
         "status":            STATUS_FULFILLING,
         "payment_status":    "succeeded",
@@ -363,6 +440,8 @@ def _handle_pi_failed(booking, booking_ref) -> dict:
         "status":            STATUS_PAYMENT_FAILED,
         "payment_status":    "failed",
         "payment_failed_at": _now(),
+        # A retry starts a new confirmation window.
+        "payment_submitted_at": None,
         "updated_at":        _now(),
     }, merge=True)
     return {"status": STATUS_PAYMENT_FAILED}
@@ -376,6 +455,7 @@ def _handle_pi_canceled(booking, booking_ref) -> dict:
     booking_ref.set({
         "status":         STATUS_CANCELED,
         "payment_status": "canceled",
+        "payment_cancel_pending": False,
         "canceled_at":    _now(),
         "updated_at":     _now(),
     }, merge=True)
@@ -427,3 +507,152 @@ def _handle_refund_event(db, booking, booking_ref, refund) -> dict:
     if refund_status == "failed" and booking.get("status") == STATUS_FAILED_REFUNDING:
         booking_ref.set({"refund_state": "failed", "updated_at": _now()}, merge=True)
     return {"status": f"refund_{refund_status or 'unknown'}"}
+
+
+# ─── Reconciliation and booking timeline ────────────────────────────────────
+
+async def reconcile_booking(db, booking: dict, *, duffel_svc, stripe_svc) -> dict:
+    """Bring a pending booking in line with Stripe and apply the timeline.
+
+    Safe to call repeatedly and concurrently with webhooks. Returns the
+    (possibly updated) booking document. Never raises: on any error the
+    booking is returned unchanged and the next call tries again.
+    """
+    booking_id = booking.get("booking_id")
+    current = booking.get("status")
+    has_intent = bool(booking.get("payment_intent_id"))
+    if not booking_id:
+        return booking
+    booking_ref = db.collection("bookings").document(booking_id)
+
+    try:
+        if current == STATUS_FULFILLING:
+            if not _timed_out(booking.get("payment_received_at") or booking.get("updated_at")):
+                return booking
+            logger.warning("Airline booking timed out booking_id=%s", booking_id)
+            await _mark_failed_and_refund(
+                db, booking, booking_ref, stripe_svc, reason=REASON_FULFILLMENT_TIMEOUT,
+            )
+        elif has_intent and current in _PROCEED_STATUSES:
+            await _reconcile_payable(db, booking, booking_ref, duffel_svc, stripe_svc)
+        elif has_intent and current == STATUS_CANCELED and booking.get("payment_cancel_pending"):
+            await _reconcile_cancel_pending(db, booking, booking_ref, duffel_svc, stripe_svc)
+        else:
+            return booking
+    except Exception as exc:
+        logger.error(
+            "Booking reconcile failed booking_id=%s: %s", booking_id, type(exc).__name__,
+        )
+        return booking
+
+    snap = booking_ref.get()
+    fresh = (snap.to_dict() or {}) if snap.exists else dict(booking)
+    fresh["booking_id"] = fresh.get("booking_id") or booking_id
+    return fresh
+
+
+async def _reconcile_payable(db, booking, booking_ref, duffel_svc, stripe_svc) -> dict:
+    intent_id = booking.get("payment_intent_id")
+    intent = stripe_svc.retrieve_payment_intent(intent_id)
+    intent_status = _get(intent, "status")
+
+    if intent_status == "succeeded":
+        _sync_intent_record(db, booking, intent, "succeeded")
+        result = await _handle_pi_succeeded(db, booking, booking_ref, intent, duffel_svc, stripe_svc)
+        # A claim whose holder never moved the booking on (e.g. crashed) must not
+        # leave a paid booking pending forever.
+        if result.get("status") == "already_claimed" and _timed_out(
+            _claimed_at(db, booking.get("booking_id"), intent_id)
+        ):
+            return await _mark_failed_and_refund(
+                db, booking, booking_ref, stripe_svc, reason=REASON_FULFILLMENT_TIMEOUT,
+            )
+        return result
+
+    if intent_status == "canceled":
+        _sync_intent_record(db, booking, intent, "canceled")
+        return _handle_pi_canceled(booking, booking_ref)
+
+    if intent_status in _SUBMITTED_INTENT_STATUSES:
+        submitted_at = booking.get("payment_submitted_at")
+        if not submitted_at:
+            # First time we see this payment in flight: the timeline starts now.
+            booking_ref.set({
+                "payment_submitted_at": _now(),
+                "payment_status":       intent_status,
+                "updated_at":           _now(),
+            }, merge=True)
+        elif _timed_out(submitted_at):
+            return _expire_payment(db, booking, booking_ref, stripe_svc)
+        return {"status": "awaiting_confirmation"}
+
+    if intent_status == "requires_payment_method":
+        if _get(intent, "last_payment_error") and booking.get("status") != STATUS_PAYMENT_FAILED:
+            _sync_intent_record(db, booking, intent, "payment_failed")
+            return _handle_pi_failed(booking, booking_ref)
+        if booking.get("payment_submitted_at"):
+            booking_ref.set({"payment_submitted_at": None, "updated_at": _now()}, merge=True)
+    return {"status": "awaiting_payment"}
+
+
+def _expire_payment(db, booking, booking_ref, stripe_svc) -> dict:
+    """Payment not confirmed in time: cancel it and close the booking."""
+    booking_id = booking.get("booking_id")
+    intent_id = booking.get("payment_intent_id")
+    try:
+        stripe_svc.cancel_payment_intent(intent_id)
+        cancel_pending = False
+    except StripeServiceError:
+        # e.g. still `processing`. Keep watching; a late success is refunded.
+        cancel_pending = True
+
+    update = {
+        "status":                 STATUS_CANCELED,
+        "failure_reason":         REASON_PAYMENT_TIMEOUT,
+        "payment_cancel_pending": cancel_pending,
+        "canceled_at":            _now(),
+        "updated_at":             _now(),
+    }
+    if not cancel_pending:
+        update["payment_status"] = "canceled"
+        record_payment(
+            db, booking_id=booking_id, payment_intent_id=intent_id,
+            uid=booking.get("uid"), status="canceled",
+        )
+    booking_ref.set(update, merge=True)
+    logger.warning(
+        "Payment confirmation timed out booking_id=%s cancel_pending=%s",
+        booking_id, cancel_pending,
+    )
+    return {"status": STATUS_CANCELED, "reason": REASON_PAYMENT_TIMEOUT}
+
+
+async def _reconcile_cancel_pending(db, booking, booking_ref, duffel_svc, stripe_svc) -> dict:
+    """A timed-out payment Stripe could not cancel yet: refund it if it lands."""
+    intent_id = booking.get("payment_intent_id")
+    intent = stripe_svc.retrieve_payment_intent(intent_id)
+    intent_status = _get(intent, "status")
+
+    if intent_status == "succeeded":
+        _sync_intent_record(db, booking, intent, "succeeded")
+        return await _handle_pi_succeeded(db, booking, booking_ref, intent, duffel_svc, stripe_svc)
+
+    if intent_status != "canceled" and intent_status not in ("processing", None):
+        try:
+            stripe_svc.cancel_payment_intent(intent_id)
+            intent_status = "canceled"
+        except StripeServiceError:
+            pass
+
+    if intent_status == "canceled":
+        record_payment(
+            db, booking_id=booking.get("booking_id"), payment_intent_id=intent_id,
+            uid=booking.get("uid"), status="canceled",
+        )
+        booking_ref.set({
+            "payment_cancel_pending": False,
+            "payment_status":         "canceled",
+            "updated_at":             _now(),
+        }, merge=True)
+        return {"status": "cancel_confirmed"}
+    return {"status": "cancel_pending"}
