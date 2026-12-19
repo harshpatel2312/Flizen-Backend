@@ -1,4 +1,6 @@
 import argparse
+import asyncio
+import contextlib
 import logging
 
 from fastapi import FastAPI
@@ -8,6 +10,8 @@ from app.core.config import settings
 from app.core.logging import configure_logging, get_logger
 from app.routes import airports, flights, health, auth, profile, bookings, payments
 from app.core.firebase import init_firebase
+from app.services import booking_watchdog
+from app.services.stripe_service import get_stripe_service
 
 # ---------------------------------------------------------------------------
 # Parse CLI arguments before anything else so logging is configured early.
@@ -34,10 +38,29 @@ logger.info("Logging initialised | terminal=%s | level=%s", _args.log_terminal, 
 # ---------------------------------------------------------------------------
 # FastAPI application
 # ---------------------------------------------------------------------------
+@contextlib.asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Applies the booking timeline even when no one is polling (see booking_watchdog).
+    task = None
+    if settings.BOOKING_WATCHDOG_INTERVAL_SECONDS > 0:
+        task = asyncio.create_task(booking_watchdog.run_forever(
+            interval_seconds=settings.BOOKING_WATCHDOG_INTERVAL_SECONDS,
+            get_db=bookings.get_bookings_db,
+            get_duffel=bookings.get_duffel_service,
+            get_stripe=get_stripe_service,
+        ))
+    yield
+    if task:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
 app = FastAPI(
     title="Flizen Flight Booking API",
     description="Premium flight booking platform API",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(

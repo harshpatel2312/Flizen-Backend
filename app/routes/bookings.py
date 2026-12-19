@@ -5,6 +5,10 @@
 - Booking summary:     GET  /api/bookings/{booking_id}          (status polling)
 - Trip details:        GET  /api/bookings/{booking_id}/details  (My Trips)
 
+Reading a single booking first reconciles it with Stripe and applies the
+booking timeline (see fulfillment_service.reconcile_booking), so the status
+page never depends on the webhook alone.
+
 Amount and currency are taken from Duffel, never from the client. Local seat
 picks are stored as UI preferences only and are never treated as
 Duffel-confirmed seat services. Bookings live in Firestore `bookings/{id}`;
@@ -41,8 +45,9 @@ from app.services.duffel_service import (
     DuffelService,
     DuffelServiceError,
 )
+from app.services.fulfillment_service import reconcile_booking
 from app.services.itinerary import airline_logo_url, extract_itinerary, extract_order_details
-from app.services.stripe_service import from_stripe_minor_units
+from app.services.stripe_service import StripeService, from_stripe_minor_units, get_stripe_service
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/api/bookings", tags=["bookings"])
@@ -472,8 +477,11 @@ async def get_booking_details(
     booking_id: str,
     uid: Annotated[str, Depends(verified_uid)],
     db: Annotated[object, Depends(get_bookings_db)],
+    duffel: Annotated[DuffelService, Depends(get_duffel_service)],
+    stripe_svc: Annotated[StripeService, Depends(get_stripe_service)],
 ) -> BookingDetails:
     data = _load_owned_booking(db, booking_id, uid)
+    data = await reconcile_booking(db, data, duffel_svc=duffel, stripe_svc=stripe_svc)
     return _to_details(data, list_payment_records(db, data["booking_id"]))
 
 
@@ -486,5 +494,8 @@ async def get_booking(
     booking_id: str,
     uid: Annotated[str, Depends(verified_uid)],
     db: Annotated[object, Depends(get_bookings_db)],
+    duffel: Annotated[DuffelService, Depends(get_duffel_service)],
+    stripe_svc: Annotated[StripeService, Depends(get_stripe_service)],
 ) -> BookingSummary:
-    return _to_summary(_load_owned_booking(db, booking_id, uid))
+    data = _load_owned_booking(db, booking_id, uid)
+    return _to_summary(await reconcile_booking(db, data, duffel_svc=duffel, stripe_svc=stripe_svc))

@@ -13,12 +13,14 @@ users/{uid}                                       profile (GET / PUT /profile)
 bookings/{bookingId}                              one booking (draft -> confirmed / refunded)
 bookings/{bookingId}/payments/{paymentIntentId}   one Stripe payment attempt
 stripe_events/{eventId}                           webhook idempotency lock
+fulfillment_claims/{paymentIntentId}              one-time claim to fulfil a paid booking
 ```
 
 ## `bookings/{bookingId}`
 
-Created by `POST /api/bookings/draft`, updated by `POST /api/payments/intents`
-and the Stripe webhook. `bookingId` is a UUID.
+Created by `POST /api/bookings/draft`, updated by `POST /api/payments/intents`,
+the Stripe webhook, and reconciliation (status polls and the background
+watchdog, which check Stripe directly and apply the booking timeline). `bookingId` is a UUID.
 
 | Field | Type | Written by | Notes |
 |---|---|---|---|
@@ -37,7 +39,9 @@ and the Stripe webhook. `bookingId` is a UUID.
 | `payment_intent_id`, `payment_status`, `payment_amount_minor`, `payment_currency` | | intents | latest PaymentIntent |
 | `stripe_charge_id` | string | webhook | |
 | `duffel_order_id`, `duffel_booking_reference` | string | webhook | only after Duffel confirms |
-| `failure_reason`, `refund_state` | string | webhook | `refund_state`: initiated, completed, partial, failed, failed_to_initiate, not_applicable |
+| `failure_reason`, `refund_state` | string | webhook, reconcile | `refund_state`: initiated, completed, partial, failed, failed_to_initiate, not_applicable. Timeline reasons: `payment_confirmation_timeout`, `fulfillment_timeout`, `paid_after_cancel` |
+| `payment_submitted_at` | ISO-8601 string | reconcile | first time the PaymentIntent was seen in flight (`processing`, `requires_action`, ...); starts the payment timeout; cleared on decline |
+| `payment_cancel_pending` | bool | reconcile | timed out but Stripe could not cancel the PaymentIntent yet; it is refunded if it succeeds |
 | `created_at`, `updated_at`, `payment_received_at`, `payment_failed_at`, `confirmed_at`, `canceled_at`, `refund_initiated_at`, `refunded_at` | ISO-8601 string | | timeline |
 
 `itinerary`:
@@ -98,6 +102,28 @@ draft_awaiting_payment | payment_failed -> canceled
 fulfilling -> failed_refunding -> refunded     (Duffel order failed; automatic refund)
 ```
 
+### Booking timeline
+
+`BOOKING_CONFIRMATION_TIMEOUT_SECONDS` (default 300) bounds how long a booking
+may stay in flight:
+
+```
+draft_awaiting_payment -> canceled             (payment submitted but not confirmed in time; PaymentIntent cancelled)
+canceled -> failed_refunding -> refunded       (that payment succeeded anyway: refunded, never fulfilled)
+fulfilling -> failed_refunding -> refunded     (airline booking not confirmed in time, measured from payment_received_at)
+```
+
+If a fulfilment crashes after Duffel created the order but before the booking
+was marked `confirmed`, the timeout refunds a booking that has an airline
+order; check the Duffel dashboard for `fulfillment_timeout` failures.
+
+## `fulfillment_claims/{paymentIntentId}`
+
+`{ booking_id, payment_intent_id, claimed_at }`. Created atomically
+(`.create()`) by whichever path first sees the payment succeed (webhook,
+status poll, watchdog); only that path creates the Duffel order. A claim that
+never led anywhere is refunded once it is older than the timeout.
+
 ## `bookings/{bookingId}/payments/{paymentIntentId}`
 
 One document per Stripe PaymentIntent. Written when the intent is created,
@@ -122,6 +148,7 @@ refund cannot be undone), so late or out-of-order webhooks are harmless.
 |---|---|
 | Stripe re-delivers an event | `stripe_events/{eventId}` is created atomically; repeats return `duplicate` |
 | Two different events for one payment | booking `status` is checked before calling Duffel; Duffel order and Stripe refund use idempotency keys |
+| Webhook, status poll, and watchdog all see the same success | `fulfillment_claims/{paymentIntentId}` is created atomically; only the winner calls Duffel |
 | Page refresh / retry on the payment page | PaymentIntent idempotency key per booking + price; payment records keyed by PaymentIntent id |
 | User goes Back and checks out again | identical open draft is reused (`draft_fingerprint`) |
 | Payment succeeds after a decline | `payment_failed` bookings can still be fulfilled and re-opened for payment |
@@ -141,5 +168,7 @@ firebase deploy --only firestore:rules,firestore:indexes --project <your-project
 |---|---|
 | `bookings`: `uid` ASC, `created_at` DESC | `GET /api/bookings` (newest first). If missing, the backend logs a warning and falls back to an unordered query sorted in Python. |
 | `bookings`: `uid` ASC, `draft_fingerprint` ASC | draft reuse lookup (best-effort; skipped on error) |
+| `bookings`: `status` ASC, `created_at` ASC | booking watchdog (recent drafts). If missing, it logs a warning and filters by `status` only. |
 
-Lookups by `bookings.payment_intent_id` use Firestore's automatic single-field index.
+Lookups by `bookings.payment_intent_id`, `bookings.status`, and
+`bookings.payment_cancel_pending` use Firestore's automatic single-field indexes.
